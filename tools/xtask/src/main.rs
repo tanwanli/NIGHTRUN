@@ -322,6 +322,87 @@ fn parse_run_opts(args: &[String]) -> RunOpts {
     o
 }
 
+/// Locate the x86_64 UEFI firmware and prepare a fresh writable NVRAM copy
+/// at `target/OVMF_VARS.fd` (stale boot entries from an earlier run can send
+/// OVMF down PXE instead of our drive). Returns `(code fd, vars fd)`.
+///
+/// `OVMF_CODE`/`OVMF_VARS` override discovery. Otherwise the common distro
+/// locations are probed, then QEMU's own pc-bios EDK2 images (MacPorts /
+/// Homebrew / source builds).
+fn ovmf_x86(target: &Path) -> (PathBuf, PathBuf) {
+    let vars_out = target.join("OVMF_VARS.fd");
+    match (std::env::var_os("OVMF_CODE"), std::env::var_os("OVMF_VARS")) {
+        (Some(code), Some(vars)) => {
+            std::fs::copy(&vars, &vars_out).expect("copy OVMF vars");
+            return (PathBuf::from(code), vars_out);
+        }
+        (None, None) => {}
+        _ => panic!("set both OVMF_CODE and OVMF_VARS, or neither"),
+    }
+
+    const PAIRS: &[(&str, &str)] = &[
+        // Debian / Ubuntu
+        (
+            "/usr/share/OVMF/OVMF_CODE_4M.fd",
+            "/usr/share/OVMF/OVMF_VARS_4M.fd",
+        ),
+        // Arch
+        (
+            "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+            "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+        ),
+        // Fedora
+        (
+            "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+            "/usr/share/edk2/ovmf/OVMF_VARS.fd",
+        ),
+        // Older Debian / Ubuntu
+        (
+            "/usr/share/OVMF/OVMF_CODE.fd",
+            "/usr/share/OVMF/OVMF_VARS.fd",
+        ),
+        // QEMU pc-bios EDK2 (MacPorts, Homebrew, source builds)
+        (
+            "/opt/local/share/qemu/edk2-x86_64-code.fd",
+            "/opt/local/share/qemu/edk2-i386-vars.fd",
+        ),
+        (
+            "/opt/homebrew/share/qemu/edk2-x86_64-code.fd",
+            "/opt/homebrew/share/qemu/edk2-i386-vars.fd",
+        ),
+        (
+            "/usr/local/share/qemu/edk2-x86_64-code.fd",
+            "/usr/local/share/qemu/edk2-i386-vars.fd",
+        ),
+    ];
+
+    for (code, vars) in PAIRS {
+        if !Path::new(code).is_file() {
+            continue;
+        }
+        if Path::new(vars).is_file() {
+            std::fs::copy(vars, &vars_out).expect("copy OVMF vars");
+            return (PathBuf::from(code), vars_out);
+        }
+        // QEMU 11 dropped the x86 vars template from pc-bios while keeping
+        // the code image. That code fd is the top of a 4 MiB flash FD, and
+        // OVMF treats an all-zero varstore as unformatted and initializes
+        // it, so a blank file covering the rest of the FD works.
+        const OVMF_FD: u64 = 4 * 1024 * 1024;
+        let code_len = std::fs::metadata(code).map(|m| m.len()).unwrap_or(0);
+        if code_len > 0 && code_len < OVMF_FD && (OVMF_FD - code_len) % 4096 == 0 {
+            let blank = (OVMF_FD - code_len) as usize;
+            std::fs::write(&vars_out, vec![0u8; blank]).expect("write blank OVMF vars");
+            println!("note: no OVMF vars template at {vars}; using a blank {blank}-byte varstore");
+            return (PathBuf::from(code), vars_out);
+        }
+    }
+    panic!(
+        "no x86_64 UEFI firmware found; install OVMF/edk2-ovmf (or QEMU with EDK2 images), \
+         or set OVMF_CODE and OVMF_VARS"
+    );
+}
+
 fn run(opts: RunOpts) {
     let root = root();
     // --img boots the real GPT/FAT32 image (required for the model, which
@@ -343,22 +424,28 @@ fn run(opts: RunOpts) {
     let mut cmd;
     match opts.arch {
         Arch::X86 => {
-            let ovmf_code = "/usr/share/OVMF/OVMF_CODE_4M.fd";
-            // Fresh vars every run: stale boot entries (e.g. from a run
-            // with different media attached) can send the firmware down
-            // PXE instead of our drive.
-            let vars = target.join("OVMF_VARS.fd");
-            std::fs::copy("/usr/share/OVMF/OVMF_VARS_4M.fd", &vars).expect("copy OVMF vars");
+            let (ovmf_code, vars) = ovmf_x86(&target);
             cmd = Command::new("qemu-system-x86_64");
-            cmd.current_dir(&root)
-                .args(["-machine", "q35"])
-                .args(["-accel", "kvm", "-accel", "tcg"])
-                .args(["-cpu", "max"])
+            cmd.current_dir(&root).args(["-machine", "q35"]);
+            // Hardware acceleration when the host offers it (KVM on Linux,
+            // HVF on macOS), falling back to TCG.
+            let accels: &[&str] = if cfg!(target_os = "macos") {
+                &["hvf", "tcg"]
+            } else {
+                &["kvm", "tcg"]
+            };
+            for accel in accels {
+                cmd.args(["-accel", accel]);
+            }
+            cmd.args(["-cpu", "max"])
                 .args(["-m", opts.mem.as_deref().unwrap_or("2G")])
                 .args(["-smp", opts.smp.as_deref().unwrap_or("8")])
                 .args([
                     "-drive",
-                    &format!("if=pflash,format=raw,readonly=on,file={ovmf_code}"),
+                    &format!(
+                        "if=pflash,format=raw,readonly=on,file={}",
+                        ovmf_code.display()
+                    ),
                 ])
                 .args([
                     "-drive",

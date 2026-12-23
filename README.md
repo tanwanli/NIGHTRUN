@@ -48,8 +48,10 @@ a verified download (pinned revision, SHA-256), image build, and flashing.
 > writing a byte. Read the device name it shows you anyway. Flashing the wrong disk is
 > not a recoverable error.
 
-You need Linux, Rust (stable + nightly), QEMU if you want to test without hardware, and
-about 6 GB of free disk for a model plus the image.
+You need Rust (stable + nightly), QEMU if you want to test without hardware, and
+about 6 GB of free disk for a model plus the image. Building the x86_64 image and
+running it under QEMU work on Linux and macOS (KVM / HVF acceleration when available);
+`install.sh` and the Pi 5 firmware build script assume Linux.
 
 ## Screenshots
 
